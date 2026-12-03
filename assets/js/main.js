@@ -30,7 +30,14 @@
         navLinks.forEach(link => link.setAttribute('tabindex', '-1'));
       } else {
         nav.removeAttribute('aria-hidden');
-        navLinks.forEach(link => link.removeAttribute('tabindex'));
+        navLinks.forEach(link => {
+          if (link.classList.contains('is-temporarily-hidden')) {
+            link.setAttribute('tabindex', '-1');
+            link.setAttribute('aria-hidden', 'true');
+          } else {
+            link.removeAttribute('tabindex');
+          }
+        });
       }
     };
 
@@ -115,11 +122,11 @@
   });
 
   if (nav && 'IntersectionObserver' in window) {
-    const navLinks = Array.from(nav.querySelectorAll('a[href^="#"]'));
+    const navLinks = Array.from(nav.querySelectorAll('a[href^="#"]:not(.is-temporarily-hidden)'));
     const sections = navLinks
       .map(link => {
         const target = document.querySelector(link.getAttribute('href'));
-        return target ? { link, target } : null;
+        return target && !target.classList.contains('is-temporarily-hidden') ? { link, target } : null;
       })
       .filter(Boolean);
 
@@ -277,7 +284,6 @@
   };
 
   setupInteractiveGroup('.service-grid', '.service-card', true);
-  setupInteractiveGroup('.article-list', '.article-row');
   setupInteractiveGroup('.people-prompts', '.mosaic-card');
 
   // 05 / Partner folder: opens smoothly when hovering a card/packet, closes on mouse-leave (tap on touch)

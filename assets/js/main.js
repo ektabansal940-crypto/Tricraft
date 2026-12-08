@@ -1,4 +1,5 @@
 (() => {
+  const bootTriCraft = () => {
   const root = document.documentElement;
   const motionQuery = window.matchMedia ? window.matchMedia('(prefers-reduced-motion: reduce)') : null;
   const finePointerQuery = window.matchMedia ? window.matchMedia('(hover: hover) and (pointer: fine)') : null;
@@ -840,7 +841,17 @@
   const articleBodyEl = document.getElementById('article-body');
 
   if ((thinkingList || articleBodyEl) && typeof fetch === 'function') {
-    const WP_POSTS_API_URL = 'https://tricraftstudio.in/wp-json/wp/v2/posts?_embed&per_page=100';
+    const WP_POSTS_ENDPOINT = 'https://tricraftstudio.in/wp-json/wp/v2/posts';
+    const WP_POSTS_API_URL = `${WP_POSTS_ENDPOINT}?_embed&per_page=100`;
+    const WP_CACHE_KEY = 'tricraft_wp_posts_v1';
+    const WP_CACHE_TTL_MS = 5 * 60 * 1000;
+    const WP_BACKGROUND_REFRESH_MS = 60 * 1000;
+    const WP_FETCH_TIMEOUT_MS = 12000;
+    const WP_SLOW_NOTICE_MS = 3500;
+    const SLUG_ALIASES = {
+      'more-visible-less-memorable': 'are-brands-becoming-more-visible-but-less-memorable',
+      'every-social-media-platform': 'does-every-brand-really-need-to-be-on-every-social-media-platform'
+    };
     const FALLBACK_IMAGES = [
       'assets/images/editorial-brand-culture.jpg',
       'assets/images/editorial-quiet-focus.jpg',
@@ -866,8 +877,24 @@
       }
     };
 
+    const normalizeSlug = rawSlug => {
+      if (!rawSlug) return '';
+      let decoded = String(rawSlug).trim();
+      try {
+        decoded = decodeURIComponent(decoded);
+      } catch {
+        // Keep trimmed slug when URL encoding is malformed
+      }
+      return decoded.replace(/^\/+|\/+$/g, '').toLowerCase();
+    };
+
+    const resolveSlug = rawSlug => {
+      const normalized = normalizeSlug(rawSlug);
+      return SLUG_ALIASES[normalized] || normalized;
+    };
+
     const isDefaultHelloWorld = post => {
-      const slug = String((post && post.slug) || '').trim().toLowerCase();
+      const slug = normalizeSlug(post && post.slug);
       const normalizedTitle = htmlToPlainText(post && post.title && post.title.rendered)
         .replace(/[!?.]+$/u, '')
         .trim()
@@ -876,6 +903,134 @@
     };
 
     const isEligiblePost = post => Boolean(post && post.status === 'publish' && !isDefaultHelloWorld(post));
+
+    const readPostsCache = (allowStale = false) => {
+      try {
+        if (!window.sessionStorage) return null;
+        const raw = window.sessionStorage.getItem(WP_CACHE_KEY);
+        if (!raw) return null;
+        const parsed = JSON.parse(raw);
+        if (!parsed || !Array.isArray(parsed.posts)) return null;
+        const ageMs = Date.now() - Number(parsed.ts || 0);
+        if (!allowStale && (!Number.isFinite(ageMs) || ageMs < 0 || ageMs > WP_CACHE_TTL_MS)) {
+          return null;
+        }
+        const eligible = parsed.posts.filter(isEligiblePost);
+        return eligible.length ? { posts: eligible, ageMs } : null;
+      } catch {
+        return null;
+      }
+    };
+
+    const writePostsCache = posts => {
+      try {
+        if (!window.sessionStorage || !Array.isArray(posts) || !posts.length) return;
+        window.sessionStorage.setItem(WP_CACHE_KEY, JSON.stringify({
+          ts: Date.now(),
+          posts
+        }));
+      } catch {
+        // Ignore storage quota or private-browsing restrictions
+      }
+    };
+
+    const fetchJsonWithTimeout = async (url, timeoutMs = WP_FETCH_TIMEOUT_MS) => {
+      const controller = typeof AbortController === 'function' ? new AbortController() : null;
+      let timedOut = false;
+      const timerId = controller
+        ? window.setTimeout(() => {
+            timedOut = true;
+            controller.abort();
+          }, timeoutMs)
+        : 0;
+
+      try {
+        const res = await fetch(url, {
+          method: 'GET',
+          mode: 'cors',
+          headers: { Accept: 'application/json' },
+          signal: controller ? controller.signal : undefined
+        });
+        if (!res.ok) {
+          const httpError = new Error(`WP REST API error: ${res.status}`);
+          httpError.status = res.status;
+          throw httpError;
+        }
+        return await res.json();
+      } catch (err) {
+        if (timedOut || (err && err.name === 'AbortError')) {
+          const timeoutErr = new Error('WP REST API request timed out');
+          timeoutErr.isTimeout = true;
+          throw timeoutErr;
+        }
+        throw err;
+      } finally {
+        if (timerId) window.clearTimeout(timerId);
+      }
+    };
+
+    const fetchJsonWithRetry = async (url, retries = 1) => {
+      let attempt = 0;
+      while (true) {
+        try {
+          return await fetchJsonWithTimeout(url);
+        } catch (err) {
+          const isClientError = err && typeof err.status === 'number' && err.status >= 400 && err.status < 500;
+          if (attempt >= retries || isClientError) throw err;
+          attempt += 1;
+          await new Promise(resolve => window.setTimeout(resolve, 600));
+        }
+      }
+    };
+
+    let inFlightPostsPromise = null;
+    const fetchEligiblePosts = ({ forceRefresh = false } = {}) => {
+      if (!forceRefresh) {
+        const cached = readPostsCache(false);
+        if (cached) return Promise.resolve({ posts: cached.posts, fromCache: true, ageMs: cached.ageMs });
+      }
+      if (!forceRefresh && inFlightPostsPromise) return inFlightPostsPromise;
+
+      const promise = fetchJsonWithRetry(WP_POSTS_API_URL, 1)
+        .then(rawPosts => {
+          const eligiblePosts = Array.isArray(rawPosts) ? rawPosts.filter(isEligiblePost) : [];
+          if (eligiblePosts.length) writePostsCache(eligiblePosts);
+          return { posts: eligiblePosts, fromCache: false, ageMs: 0 };
+        })
+        .finally(() => {
+          if (inFlightPostsPromise === promise) inFlightPostsPromise = null;
+        });
+
+      inFlightPostsPromise = promise;
+      return promise;
+    };
+
+    const fetchSinglePostBySlug = async slug => {
+      if (!slug) return null;
+      const payload = await fetchJsonWithRetry(`${WP_POSTS_ENDPOINT}?_embed&slug=${encodeURIComponent(slug)}`, 1);
+      if (Array.isArray(payload) && payload.length && isEligiblePost(payload[0])) {
+        return payload[0];
+      }
+      return null;
+    };
+
+    const fetchSinglePostById = async id => {
+      if (!id || !/^\d+$/.test(id)) return null;
+      const payload = await fetchJsonWithRetry(`${WP_POSTS_ENDPOINT}/${encodeURIComponent(id)}?_embed`, 1);
+      return isEligiblePost(payload) ? payload : null;
+    };
+
+    const findPostInList = (posts, requestedSlug, requestedId) => {
+      if (!Array.isArray(posts) || !posts.length) return null;
+      const normalizedReq = normalizeSlug(requestedSlug);
+      const resolvedReq = resolveSlug(requestedSlug);
+      return posts.find(p => {
+        const postSlug = normalizeSlug(p && p.slug);
+        if (resolvedReq && (postSlug === resolvedReq || postSlug === normalizedReq)) return true;
+        if (requestedId && String((p && p.id) || '') === requestedId) return true;
+        return false;
+      }) || null;
+    };
 
     const getPostCategory = post => {
       const termGroups = post && post._embedded && Array.isArray(post._embedded['wp:term'])
@@ -912,6 +1067,7 @@
     };
 
     const getPostMedia = (post, idx, titleText) => {
+      const fallbackSrc = FALLBACK_IMAGES[Math.abs(idx) % FALLBACK_IMAGES.length];
       const embeddedMedia = post && post._embedded && Array.isArray(post._embedded['wp:featuredmedia'])
         ? post._embedded['wp:featuredmedia']
         : [];
@@ -925,15 +1081,25 @@
         if (isSafeUrl(candidateUrl)) {
           const alt = htmlToPlainText(media.alt_text) || titleText || 'TriCraft editorial article image';
           const caption = htmlToPlainText(media.caption && media.caption.rendered);
-          return { src: candidateUrl, alt, caption, isFallback: false };
+          return { src: candidateUrl, fallbackSrc, alt, caption, isFallback: false };
         }
       }
       return {
-        src: FALLBACK_IMAGES[Math.abs(idx) % FALLBACK_IMAGES.length],
+        src: fallbackSrc,
+        fallbackSrc,
         alt: titleText || 'TriCraft editorial article image',
         caption: '',
         isFallback: true
       };
+    };
+
+    const attachImageFallback = (imgEl, fallbackSrc) => {
+      if (!imgEl || !fallbackSrc) return;
+      imgEl.addEventListener('error', () => {
+        if (imgEl.dataset.fallbackApplied === 'true') return;
+        imgEl.dataset.fallbackApplied = 'true';
+        imgEl.src = fallbackSrc;
+      });
     };
 
     const getArticleHref = post => {
@@ -1026,6 +1192,7 @@
       img.alt = media.alt;
       img.loading = includeExcerpt ? 'eager' : 'lazy';
       img.decoding = 'async';
+      attachImageFallback(img, media.fallbackSrc);
       thumb.appendChild(img);
 
       const copy = document.createElement('div');
@@ -1099,6 +1266,11 @@
       }
     };
 
+    const getPostsSignature = posts =>
+      Array.isArray(posts)
+        ? posts.map(p => `${p.id}:${p.modified_gmt || p.date || p.slug}`).join('|')
+        : '';
+
     const renderDynamicThinkingPosts = posts => {
       Array.from(thinkingList.querySelectorAll('.article-row, .article-thumb')).forEach(oldEl => {
         pendingTargets.delete(oldEl);
@@ -1108,130 +1280,63 @@
       mountAnimatedCards(thinkingList, built);
     };
 
-    const renderSingleArticlePage = async () => {
-      const stateEl = document.getElementById('article-state');
-      const stateTitle = stateEl ? stateEl.querySelector('.article-state-title') : null;
-      const stateCopy = stateEl ? stateEl.querySelector('.article-state-copy') : null;
-      const headerEl = document.getElementById('article-header');
-      const categoryEl = document.getElementById('article-category');
-      const deskLabelEl = document.getElementById('article-desk-label');
-      const titleEl = document.getElementById('article-title');
-      const authorEl = document.getElementById('article-author');
-      const dateEl = document.getElementById('article-date');
-      const figureEl = document.getElementById('article-figure');
-      const imageEl = document.getElementById('article-image');
-      const figcaptionEl = document.getElementById('article-figcaption');
-      const nextLinkEl = document.getElementById('article-next-link');
-      const moreSection = document.getElementById('article-more');
-      const moreGrid = document.getElementById('article-more-grid');
+    const stateEl = document.getElementById('article-state');
+    const stateTitle = stateEl ? stateEl.querySelector('.article-state-title') : null;
+    const stateCopy = stateEl ? stateEl.querySelector('.article-state-copy') : null;
+    const stateActionsEl = document.getElementById('article-state-actions');
+    const retryBtnEl = document.getElementById('article-retry-btn');
+    const headerEl = document.getElementById('article-header');
+    const categoryEl = document.getElementById('article-category');
+    const deskLabelEl = document.getElementById('article-desk-label');
+    const titleEl = document.getElementById('article-title');
+    const authorEl = document.getElementById('article-author');
+    const dateEl = document.getElementById('article-date');
+    const figureEl = document.getElementById('article-figure');
+    const imageEl = document.getElementById('article-image');
+    const figcaptionEl = document.getElementById('article-figcaption');
+    const nextLinkEl = document.getElementById('article-next-link');
+    const moreSection = document.getElementById('article-more');
+    const moreGrid = document.getElementById('article-more-grid');
+    let activeArticleLoadToken = 0;
 
-      const showErrorState = (heading, message) => {
-        if (stateTitle) stateTitle.textContent = heading;
-        if (stateCopy) stateCopy.textContent = message;
-        if (stateEl) stateEl.hidden = false;
-        if (headerEl) headerEl.hidden = true;
-        if (figureEl) figureEl.hidden = true;
-        articleBodyEl.hidden = true;
-      };
+    const showLoadingState = () => {
+      if (stateTitle) stateTitle.textContent = 'Loading perspective…';
+      if (stateCopy) stateCopy.textContent = 'Fetching the complete article from The Thinking Desk.';
+      if (stateActionsEl) stateActionsEl.hidden = true;
+      if (retryBtnEl) retryBtnEl.disabled = false;
+      if (stateEl) stateEl.hidden = false;
+      if (headerEl) headerEl.hidden = true;
+      if (figureEl) figureEl.hidden = true;
+      if (articleBodyEl) articleBodyEl.hidden = true;
+      if (moreSection) moreSection.hidden = true;
+      if (nextLinkEl) nextLinkEl.hidden = true;
+    };
 
-      const params = new URLSearchParams(window.location.search);
-      const requestedSlug = (params.get('slug') || '').trim();
-      const requestedId = (params.get('id') || '').trim();
-
-      if (!requestedSlug && !requestedId) {
-        showErrorState('Article not specified', 'Choose a perspective from The Thinking Desk to read the full article.');
-        return;
+    const showErrorState = (heading, message, { allowRetry = true } = {}) => {
+      if (stateTitle) stateTitle.textContent = heading;
+      if (stateCopy) stateCopy.textContent = message;
+      if (stateActionsEl) stateActionsEl.hidden = false;
+      if (retryBtnEl) {
+        retryBtnEl.hidden = !allowRetry;
+        retryBtnEl.disabled = false;
       }
+      if (stateEl) stateEl.hidden = false;
+      if (headerEl) headerEl.hidden = true;
+      if (figureEl) figureEl.hidden = true;
+      if (articleBodyEl) articleBodyEl.hidden = true;
+      if (moreSection) moreSection.hidden = true;
+      if (nextLinkEl) nextLinkEl.hidden = true;
+    };
 
-      try {
-        const res = await fetch(WP_POSTS_API_URL);
-        if (!res.ok) throw new Error(`WP REST API error: ${res.status}`);
-        const rawPosts = await res.json();
-        const eligiblePosts = Array.isArray(rawPosts) ? rawPosts.filter(isEligiblePost) : [];
-
-        let targetPost = eligiblePosts.find(p =>
-          (requestedSlug && String(p.slug || '').trim() === requestedSlug) ||
-          (requestedId && String(p.id || '') === requestedId)
-        );
-
-        // Fallback direct slug lookup if >100 posts exist cleanly on WP
-        if (!targetPost && requestedSlug) {
-          const slugRes = await fetch(`https://tricraftstudio.in/wp-json/wp/v2/posts?_embed&slug=${encodeURIComponent(requestedSlug)}`);
-          if (slugRes.ok) {
-            const slugPosts = await slugRes.json();
-            if (Array.isArray(slugPosts) && slugPosts.length && isEligiblePost(slugPosts[0])) {
-              targetPost = slugPosts[0];
-            }
-          }
-        }
-
-        if (!targetPost) {
-          showErrorState('Article unavailable', 'This perspective is either unpublished or no longer available. Return to The Thinking Desk to browse published essays.');
-          return;
-        }
-
-        const titleText = htmlToPlainText(targetPost.title && targetPost.title.rendered) || 'The Thinking Desk';
-        const categoryText = getPostCategory(targetPost);
-        const authorText = getPostAuthor(targetPost);
-        const formattedDate = formatPostDate(targetPost.date);
-        const targetIndex = Math.max(0, eligiblePosts.findIndex(p => p.id === targetPost.id));
-        const media = getPostMedia(targetPost, targetIndex, titleText);
-
-        document.title = `${titleText} — TriCraft`;
-        const descMeta = document.querySelector('meta[name="description"]');
-        const plainExcerpt = htmlToPlainText(targetPost.excerpt && targetPost.excerpt.rendered);
-        if (descMeta && plainExcerpt) descMeta.setAttribute('content', plainExcerpt);
-
-        if (categoryEl) {
-          categoryEl.textContent = categoryText && categoryText.toLowerCase() !== 'uncategorized'
-            ? categoryText.toUpperCase()
-            : 'PERSPECTIVES';
-        }
-        if (deskLabelEl) {
-          deskLabelEl.textContent = `04 / THE THINKING DESK · ESSAY ${String(targetIndex + 1).padStart(2, '0')}`;
-        }
-        if (titleEl) titleEl.textContent = titleText;
-        if (authorEl) authorEl.textContent = authorText;
-        if (dateEl) {
-          if (formattedDate) {
-            dateEl.textContent = `Published ${formattedDate}`;
-            if (targetPost.date) dateEl.setAttribute('datetime', targetPost.date);
-          } else {
-            dateEl.textContent = 'The Thinking Desk';
-          }
-        }
-
-        if (figureEl && imageEl && !media.isFallback) {
-          imageEl.src = media.src;
-          imageEl.alt = media.alt;
-          if (figcaptionEl && media.caption) {
-            figcaptionEl.textContent = media.caption;
-            figcaptionEl.hidden = false;
-          }
-          figureEl.hidden = false;
-        } else if (figureEl && imageEl && media.src) {
-          imageEl.src = media.src;
-          imageEl.alt = media.alt;
-          figureEl.hidden = false;
-        }
-
-        const bodyFragment = sanitizeWordPressHtml(targetPost.content && targetPost.content.rendered);
-        const attributionNote = document.createElement('p');
-        attributionNote.className = 'article-attribution-note';
-        attributionNote.textContent = formattedDate
-          ? `Published in The Thinking Desk by ${authorText} · ${formattedDate}.`
-          : `Published in The Thinking Desk by ${authorText}.`;
-        bodyFragment.appendChild(attributionNote);
-
-        articleBodyEl.replaceChildren(bodyFragment);
-
-        if (stateEl) stateEl.hidden = true;
-        if (headerEl) headerEl.hidden = false;
-        articleBodyEl.hidden = false;
-
-        // Wire Next Article & More Perspectives from remaining published WordPress posts
-        const otherPosts = eligiblePosts.filter(p => p.id !== targetPost.id);
-        if (nextLinkEl && otherPosts.length) {
+    const populateRelatedPosts = (targetPost, eligiblePosts) => {
+      if (!Array.isArray(eligiblePosts) || !eligiblePosts.length) return;
+      const targetIndex = Math.max(0, eligiblePosts.findIndex(p => p.id === targetPost.id));
+      if (deskLabelEl) {
+        deskLabelEl.textContent = `04 / THE THINKING DESK · ESSAY ${String(targetIndex + 1).padStart(2, '0')}`;
+      }
+      const otherPosts = eligiblePosts.filter(p => p.id !== targetPost.id);
+      if (nextLinkEl) {
+        if (otherPosts.length) {
           const nextIdx = (targetIndex + 1) % eligiblePosts.length;
           const nextPost = eligiblePosts[nextIdx] && eligiblePosts[nextIdx].id !== targetPost.id
             ? eligiblePosts[nextIdx]
@@ -1244,43 +1349,266 @@
           arrowSpan.textContent = '↗';
           nextLinkEl.appendChild(arrowSpan);
           nextLinkEl.hidden = false;
+        } else {
+          nextLinkEl.hidden = true;
         }
+      }
 
-        if (moreSection && moreGrid && otherPosts.length) {
+      if (moreSection && moreGrid) {
+        if (otherPosts.length) {
           const moreCards = otherPosts.slice(0, 3).map(post => {
             const origIdx = Math.max(0, eligiblePosts.findIndex(p => p.id === post.id));
             return buildThinkingCard(post, origIdx, false);
           });
           moreSection.hidden = false;
           mountAnimatedCards(moreGrid, moreCards);
+        } else {
+          moreSection.hidden = true;
         }
-      } catch {
-        showErrorState(
-          'Unable to load article',
-          'We could not reach The Thinking Desk right now. Please try again or return to the homepage.'
-        );
       }
     };
 
-    if (thinkingList) {
-      fetch(WP_POSTS_API_URL)
-        .then(res => {
-          if (!res.ok) throw new Error(`WP REST API error: ${res.status}`);
-          return res.json();
+    const renderArticleContent = (targetPost, eligiblePosts = []) => {
+      const titleText = htmlToPlainText(targetPost.title && targetPost.title.rendered) || 'The Thinking Desk';
+      const categoryText = getPostCategory(targetPost);
+      const authorText = getPostAuthor(targetPost);
+      const formattedDate = formatPostDate(targetPost.date);
+      const foundIdx = Array.isArray(eligiblePosts) ? eligiblePosts.findIndex(p => p.id === targetPost.id) : -1;
+      const targetIndex = Math.max(0, foundIdx);
+      const media = getPostMedia(targetPost, targetIndex, titleText);
+
+      document.title = `${titleText} — TriCraft`;
+      const descMeta = document.querySelector('meta[name="description"]');
+      const plainExcerpt = htmlToPlainText(targetPost.excerpt && targetPost.excerpt.rendered);
+      if (descMeta && plainExcerpt) descMeta.setAttribute('content', plainExcerpt);
+
+      if (categoryEl) {
+        categoryEl.textContent = categoryText && categoryText.toLowerCase() !== 'uncategorized'
+          ? categoryText.toUpperCase()
+          : 'PERSPECTIVES';
+      }
+      if (deskLabelEl) {
+        deskLabelEl.textContent = foundIdx >= 0
+          ? `04 / THE THINKING DESK · ESSAY ${String(targetIndex + 1).padStart(2, '0')}`
+          : '04 / THE THINKING DESK';
+      }
+      if (titleEl) titleEl.textContent = titleText;
+      if (authorEl) authorEl.textContent = authorText;
+      if (dateEl) {
+        if (formattedDate) {
+          dateEl.textContent = `Published ${formattedDate}`;
+          if (targetPost.date) dateEl.setAttribute('datetime', targetPost.date);
+        } else {
+          dateEl.textContent = 'The Thinking Desk';
+          dateEl.removeAttribute('datetime');
+        }
+      }
+
+      if (figureEl && imageEl && media.src) {
+        delete imageEl.dataset.fallbackApplied;
+        attachImageFallback(imageEl, media.fallbackSrc);
+        imageEl.src = media.src;
+        imageEl.alt = media.alt;
+        if (figcaptionEl) {
+          if (media.caption && !media.isFallback) {
+            figcaptionEl.textContent = media.caption;
+            figcaptionEl.hidden = false;
+          } else {
+            figcaptionEl.textContent = '';
+            figcaptionEl.hidden = true;
+          }
+        }
+        figureEl.hidden = false;
+      }
+
+      const bodyFragment = sanitizeWordPressHtml(targetPost.content && targetPost.content.rendered);
+      const attributionNote = document.createElement('p');
+      attributionNote.className = 'article-attribution-note';
+      attributionNote.textContent = formattedDate
+        ? `Published in The Thinking Desk by ${authorText} · ${formattedDate}.`
+        : `Published in The Thinking Desk by ${authorText}.`;
+      bodyFragment.appendChild(attributionNote);
+
+      articleBodyEl.replaceChildren(bodyFragment);
+
+      if (stateEl) stateEl.hidden = true;
+      if (headerEl) headerEl.hidden = false;
+      articleBodyEl.hidden = false;
+
+      if (Array.isArray(eligiblePosts) && eligiblePosts.length) {
+        populateRelatedPosts(targetPost, eligiblePosts);
+      }
+    };
+
+    const renderSingleArticlePage = async ({ forceRefresh = false } = {}) => {
+      const loadToken = ++activeArticleLoadToken;
+      const params = new URLSearchParams(window.location.search);
+      const requestedSlug = (params.get('slug') || '').trim();
+      const requestedId = (params.get('id') || '').trim();
+
+      if (!requestedSlug && !requestedId) {
+        showErrorState(
+          'Article not specified',
+          'Choose a perspective from The Thinking Desk to read the full article.',
+          { allowRetry: false }
+        );
+        return;
+      }
+
+      if (!forceRefresh) {
+        const cached = readPostsCache(false);
+        const cachedMatch = cached ? findPostInList(cached.posts, requestedSlug, requestedId) : null;
+        if (cachedMatch) {
+          renderArticleContent(cachedMatch, cached.posts);
+          if (cached.ageMs > WP_BACKGROUND_REFRESH_MS) {
+            fetchEligiblePosts({ forceRefresh: true })
+              .then(result => {
+                if (loadToken !== activeArticleLoadToken || !result.posts.length) return;
+                const freshMatch = findPostInList(result.posts, requestedSlug, requestedId);
+                if (freshMatch) populateRelatedPosts(freshMatch, result.posts);
+              })
+              .catch(() => {});
+          }
+          return;
+        }
+      }
+
+      showLoadingState();
+
+      let rendered = false;
+      let slowNoticeTimer = window.setTimeout(() => {
+        if (loadToken !== activeArticleLoadToken || rendered) return;
+        if (stateCopy) {
+          stateCopy.textContent = 'Still connecting to The Thinking Desk… Thanks for your patience.';
+        }
+      }, WP_SLOW_NOTICE_MS);
+
+      const clearSlowNotice = () => {
+        if (slowNoticeTimer) {
+          window.clearTimeout(slowNoticeTimer);
+          slowNoticeTimer = 0;
+        }
+      };
+
+      const resolvedSlug = resolveSlug(requestedSlug);
+      let resolvedTargetPost = null;
+      let listPosts = [];
+      let listError = null;
+      let directError = null;
+
+      const listPromise = fetchEligiblePosts({ forceRefresh: true })
+        .then(result => {
+          listPosts = result.posts;
+          if (loadToken !== activeArticleLoadToken) return;
+          if (!rendered) {
+            const match = findPostInList(listPosts, requestedSlug, requestedId);
+            if (match) {
+              resolvedTargetPost = match;
+              rendered = true;
+              clearSlowNotice();
+              renderArticleContent(match, listPosts);
+            }
+          } else if (resolvedTargetPost && listPosts.length) {
+            populateRelatedPosts(resolvedTargetPost, listPosts);
+          }
         })
-        .then(posts => {
-          if (!Array.isArray(posts)) return;
-          const eligiblePosts = posts.filter(isEligiblePost);
-          if (!eligiblePosts.length) return; // Retain the 4 static fallback cards
-          renderDynamicThinkingPosts(eligiblePosts);
-        })
-        .catch(() => {
-          // Keep the existing static fallback cards cleanly on network/API failure
+        .catch(err => {
+          listError = err;
         });
+
+      const directPromise = (resolvedSlug
+        ? fetchSinglePostBySlug(resolvedSlug)
+        : (requestedId ? fetchSinglePostById(requestedId) : Promise.resolve(null)))
+        .then(post => {
+          if (loadToken !== activeArticleLoadToken || !post) return;
+          if (!rendered) {
+            resolvedTargetPost = post;
+            rendered = true;
+            clearSlowNotice();
+            renderArticleContent(post, listPosts);
+          }
+        })
+        .catch(err => {
+          directError = err;
+        });
+
+      await Promise.allSettled([directPromise, listPromise]);
+      clearSlowNotice();
+
+      if (loadToken !== activeArticleLoadToken || rendered) return;
+
+      const staleCache = readPostsCache(true);
+      const staleMatch = staleCache ? findPostInList(staleCache.posts, requestedSlug, requestedId) : null;
+      if (staleMatch) {
+        renderArticleContent(staleMatch, staleCache.posts);
+        return;
+      }
+
+      if (listError || directError) {
+        const primaryErr = listError || directError;
+        const isTimeout = Boolean(primaryErr && primaryErr.isTimeout);
+        showErrorState(
+          isTimeout ? 'Connection timed out' : 'Unable to load article',
+          isTimeout
+            ? 'The Thinking Desk is taking longer than usual to respond. Please try again or return to the homepage.'
+            : 'We could not reach The Thinking Desk right now. Please try again or return to the homepage.',
+          { allowRetry: true }
+        );
+        return;
+      }
+
+      showErrorState(
+        'Article unavailable',
+        'This perspective is either unpublished or no longer available. Return to The Thinking Desk to browse published essays.',
+        { allowRetry: false }
+      );
+    };
+
+    if (thinkingList) {
+      const cached = readPostsCache(false);
+      let renderedSignature = '';
+      if (cached && cached.posts.length) {
+        renderDynamicThinkingPosts(cached.posts);
+        renderedSignature = getPostsSignature(cached.posts);
+      }
+
+      if (!cached || cached.ageMs > WP_BACKGROUND_REFRESH_MS) {
+        fetchEligiblePosts({ forceRefresh: Boolean(cached) })
+          .then(result => {
+            if (!result.posts.length) return;
+            const nextSignature = getPostsSignature(result.posts);
+            if (nextSignature !== renderedSignature) {
+              renderDynamicThinkingPosts(result.posts);
+            }
+          })
+          .catch(() => {
+            // Keep existing cached or static fallback cards cleanly on network/API failure
+          });
+      }
     }
 
     if (articleBodyEl) {
+      if (retryBtnEl) {
+        retryBtnEl.addEventListener('click', () => {
+          retryBtnEl.disabled = true;
+          renderSingleArticlePage({ forceRefresh: true });
+        });
+      }
+
       renderSingleArticlePage();
+
+      window.addEventListener('pageshow', event => {
+        if (event.persisted && articleBodyEl.hidden) {
+          renderSingleArticlePage();
+        }
+      });
     }
+  }
+  };
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootTriCraft, { once: true });
+  } else {
+    bootTriCraft();
   }
 })();
